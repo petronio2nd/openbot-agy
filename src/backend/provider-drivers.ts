@@ -42,6 +42,7 @@ import { readMuseAccount } from "./agent/muse-login";
 import { claudeModelName, modelsAfterOpenCodeDiscoveryFailure, serviceTierFields } from "./agent/provider-models";
 import type { TurnContext } from "./agent/turn-context";
 import type { AgentClient } from "./agent-client";
+import { readAntigravityCliUsage } from "./antigravity-cli-usage";
 import { ANTIGRAVITY_TOKEN_FILE, importAntigravityToken, readAntigravityEmail } from "./antigravity-token-import";
 import { CodexAppServerClient } from "./app-server-client";
 import { ClaudeAgentClient } from "./claude-client";
@@ -1019,6 +1020,16 @@ export const BUILT_IN_PROVIDER_DRIVERS: readonly BuiltInProviderDriver[] = [
           antigravityUsesSavedKey(context)
             ? Effect.succeed({ email: null })
             : readAntigravityEmail(antigravityTokenFile(context)).pipe(Effect.map((email) => ({ email }))),
+        readRateLimits: () =>
+          antigravityUsesSavedKey(context)
+            ? Effect.succeed({ rateLimits: null, rateLimitsByLimitId: null })
+            : readAntigravityCliUsage({
+                executable: cli.executable,
+                geminiDir: antigravityGeminiHome({ ...process.env, ...context.accountEnvironment }),
+                appDataDir: ANTIGRAVITY_APP_DATA,
+                tokenFile: antigravityTokenFile(context),
+                env: { ...ANTIGRAVITY_ENV, ...cliPathEnvironment(cli) },
+              }).pipe(Effect.mapError((failure) => providerFailure(failure.cause))),
       }),
     createProfileClient: (cli, timeout, context) =>
       new AcpAgentClient(cli, timeout, {
