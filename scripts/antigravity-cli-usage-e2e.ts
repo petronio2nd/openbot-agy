@@ -71,6 +71,19 @@ const calls = join(root, "calls.log");
 const mode = join(root, "mode");
 writeFileSync(mode, "ok");
 const fake = join(root, "fake-agy");
+const marker = join(root, "marker");
+// A descendant of the CLI that outlives its parent and tries to write into the home afterwards.
+const kidScript = join(root, "kid.js");
+writeFileSync(
+  kidScript,
+  `const fs = require("node:fs");
+setTimeout(() => {
+  fs.mkdirSync(process.env.HOME + "/.gemini", { recursive: true });
+  fs.writeFileSync(process.env.HOME + "/.gemini/late", "x");
+  fs.writeFileSync(${JSON.stringify(marker)}, "x");
+}, 800);
+`,
+);
 writeFileSync(
   fake,
   `#!/usr/bin/env node
@@ -79,7 +92,7 @@ const path = require("node:path");
 const mode = fs.readFileSync(${JSON.stringify(mode)}, "utf8");
 const folder = path.join(process.env.HOME, ".gemini", "antigravity-cli");
 const token = path.join(folder, "antigravity-oauth-token");
-const entry = { pid: process.pid, argv: process.argv.slice(2), home: process.env.HOME, geminiHome: process.env.GEMINI_HOME ?? null };
+const entry = { noUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, pid: process.pid, argv: process.argv.slice(2), home: process.env.HOME, geminiHome: process.env.GEMINI_HOME ?? null };
 try {
   entry.copy = !fs.lstatSync(folder).isSymbolicLink() && !fs.lstatSync(token).isSymbolicLink();
   entry.mode = (fs.statSync(token).mode & 0o777).toString(8);
@@ -90,7 +103,11 @@ fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(entry) + "\\n");
 if (mode === "fail") { process.stderr.write("boom\\n"); process.exit(3); }
 if (!entry.token) { process.stdout.write("Not signed in\\n"); process.exit(0); }
 const out = ${JSON.stringify(OUTPUT)}.replace("94%", entry.token === "token-B" ? "50%" : "94%");
-if (mode === "slow") setTimeout(() => process.stdout.write(out + "\\n"), 60000);
+if (mode === "child") {
+  const kid = require("node:child_process").spawn(process.execPath, [${JSON.stringify(kidScript)}], { stdio: "ignore" });
+  kid.unref();
+  process.stdout.write(out + "\\n");
+} else if (mode === "slow") setTimeout(() => process.stdout.write(out + "\\n"), 60000);
 else if (mode === "wait") setTimeout(() => { process.stdout.write(out + "\\n"); }, 400);
 else process.stdout.write(out + "\\n");
 `,
@@ -180,6 +197,44 @@ try {
   await sleep(500);
   assert.equal(alive(running.pid), false, "cancelling the read kills the CLI");
   assert.deepEqual(homes(), []);
+
+  // A new read right after a cancelled one does not inherit the cancellation.
+  clearAntigravityUsageCache();
+  writeFileSync(mode, "slow");
+  const first2 = new AbortController();
+  const cancelled = Effect.runPromise(readAntigravityCliUsage(source).pipe(Effect.result), {
+    signal: first2.signal,
+  }).catch(() => undefined);
+  await sleep(600);
+  first2.abort();
+  writeFileSync(mode, "ok");
+  const again = await read();
+  assert.equal(again._tag, "Success", "the new read is its own execution");
+  await cancelled;
+  assert.deepEqual(homes(), []);
+
+  // A descendant that outlives the CLI is killed before the home is removed and cannot recreate it.
+  clearAntigravityUsageCache();
+  writeFileSync(mode, "child");
+  assert.equal((await read())._tag, "Success");
+  await sleep(1500);
+  assert.equal(existsSync(marker), false, "the descendant did not survive");
+  assert.deepEqual(homes(), [], "nothing was recreated under the temp folder");
+
+  // The updater is switched off for the CLI.
+  assert.equal(log().at(-1).noUpdate, "true");
+
+  // Any error other than a missing login is a failed read, not "no usage".
+  clearAntigravityUsageCache();
+  writeFileSync(mode, "ok");
+  const calls0 = log().length;
+  chmodSync(appData, 0o000);
+  try {
+    assert.equal((await read())._tag, "Failure", "EACCES is a failure");
+  } finally {
+    chmodSync(appData, 0o755);
+  }
+  assert.equal(log().length, calls0);
 
   // Without a login there is nothing to read and the CLI is not started.
   clearAntigravityUsageCache();

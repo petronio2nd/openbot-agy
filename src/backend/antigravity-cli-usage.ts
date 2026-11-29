@@ -1,9 +1,9 @@
-import { execFile } from "node:child_process";
-import { chmod, copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { type FileHandle, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import type {
   AccountRateLimitGroupResult,
   AccountRateLimitsReadResult,
@@ -20,11 +20,11 @@ const USAGE_FAILURE_CACHE_MS = 60_000;
 const FIVE_HOUR_WINDOW_MINS = 300;
 const WEEKLY_WINDOW_MINS = 10_080;
 const LIMIT_ID = "antigravity";
+// AGY_CLI_DISABLE_AUTO_UPDATE is in the strings of the CLI binary; the OpenBot sets it for every other launch too.
+const ANTIGRAVITY_NO_UPDATE_ENV = { AGY_CLI_DISABLE_AUTO_UPDATE: "true" } as const;
 // The print mode of the CLI takes neither --gemini-dir nor --app-data-dir: it always reads
 // $HOME/.gemini/antigravity-cli. The ACP login lives in <gemini dir>/antigravity-acp.
 const PRINT_MODE_APP_DATA = "antigravity-cli";
-
-const execFileAsync = promisify(execFile);
 
 const NO_USAGE: AccountRateLimitsReadResult = { rateLimits: null, rateLimitsByLimitId: null };
 
@@ -100,45 +100,134 @@ export interface AntigravityUsageSource {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
+interface TokenRead {
+  readonly bytes: Buffer;
+  readonly identity: string;
+}
+
+const isMissing = (error: unknown) => error instanceof Error && "code" in error && error.code === "ENOENT";
+
+/** Bytes and identity come from the same open file, so a login swapped in between cannot mix the two. */
+async function readToken(tokenFile: string): Promise<TokenRead | null> {
+  let handle: FileHandle;
+  try {
+    handle = await open(tokenFile, "r");
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    const bytes = await handle.readFile();
+    return { bytes, identity: [info.ino, info.size, info.mtimeMs].join(":") };
+  } finally {
+    await handle.close();
+  }
+}
+
+function killGroup(child: ChildProcess): void {
+  try {
+    if (child.pid && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
+/** Runs the CLI in its own process group; the whole group is killed when it exits, times out or is cancelled. */
+function runCli(executable: string, env: NodeJS.ProcessEnv, cwd: string, signal: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, [...USAGE_ARGV], {
+      cwd,
+      env,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let failure: Error | null = null;
+    const fail = (error: Error) => {
+      failure ??= error;
+      killGroup(child);
+    };
+    const timer = setTimeout(() => fail(new Error("The Antigravity CLI /usage timed out.")), USAGE_PROCESS_TIMEOUT_MS);
+    const onAbort = () => fail(new Error("The Antigravity CLI /usage was cancelled."));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > USAGE_MAX_OUTPUT_BYTES) fail(new Error("The Antigravity CLI /usage output was too large."));
+      else chunks.push(chunk);
+    });
+    child.stderr?.resume();
+    child.once("error", (error) => fail(error));
+    child.once("exit", () => killGroup(child));
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      killGroup(child);
+      if (failure) reject(failure);
+      else if (code !== 0) reject(new Error(`The Antigravity CLI /usage exited with code ${code}.`));
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+  });
+}
+
 /**
  * The print mode of the CLI looks for its login in $HOME/.gemini/antigravity-cli. Each read gets its own
  * exclusive home with only the login file copied in (owner-only), and removes that home afterwards.
  * The live account folder is never linked, so the CLI cannot write logs or conversations into it.
+ * A home that cannot be removed fails the read: a login copy is never left on disk silently.
  */
-async function withUsageHome<T>(tokenFile: string, use: (home: string) => Promise<T>): Promise<T> {
+async function withUsageHome<T>(token: Buffer, name: string, use: (home: string) => Promise<T>): Promise<T> {
   const home = await mkdtemp(join(tmpdir(), "openbot-antigravity-usage-"));
+  let result: { value: T } | { error: unknown };
   try {
     const folder = join(home, ".gemini", PRINT_MODE_APP_DATA);
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    const copy = join(folder, basename(tokenFile));
-    await copyFile(tokenFile, copy);
-    await chmod(copy, 0o600);
-    return await use(home);
+    await writeFile(join(folder, name), token, { mode: 0o600, flag: "wx" });
+    result = { value: await use(home) };
+  } catch (error) {
+    result = { error };
+  }
+  try {
+    await rm(home, { recursive: true, force: true });
+    if (existsSync(home)) throw new Error("The usage home could not be removed.");
+  } catch (cleanup) {
+    throw new AntigravityUsageFailed({ cause: cleanup });
+  }
+  if ("error" in result) throw result.error;
+  return result.value;
+}
+
+async function runUsage(
+  source: AntigravityUsageSource,
+  token: Buffer,
+  signal: AbortSignal,
+): Promise<AccountRateLimitsReadResult> {
+  try {
+    const stdout = await withUsageHome(token, basename(source.tokenFile), (home) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...ANTIGRAVITY_NO_UPDATE_ENV,
+        ...source.env,
+        HOME: home,
+        USERPROFILE: home,
+      };
+      delete env.GEMINI_HOME;
+      return runCli(source.executable, env, home, signal);
+    });
+    const parsed = parseAntigravityUsage(stdout);
+    if (!parsed) throw new Error("The Antigravity CLI /usage output had no recognisable limits.");
+    return parsed;
   } finally {
-    await rm(home, { recursive: true, force: true }).catch(() => undefined);
+    token.fill(0);
   }
 }
 
-async function runUsage(source: AntigravityUsageSource, signal: AbortSignal): Promise<AccountRateLimitsReadResult> {
-  const stdout = await withUsageHome(source.tokenFile, async (home) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, ...source.env, HOME: home, USERPROFILE: home };
-    delete env.GEMINI_HOME;
-    const result = await execFileAsync(source.executable, [...USAGE_ARGV], {
-      cwd: home,
-      env,
-      timeout: USAGE_PROCESS_TIMEOUT_MS,
-      maxBuffer: USAGE_MAX_OUTPUT_BYTES,
-      windowsHide: true,
-      signal,
-    });
-    return result.stdout;
-  });
-  const parsed = parseAntigravityUsage(stdout);
-  if (!parsed) throw new Error("The Antigravity CLI /usage output had no recognisable limits.");
-  return parsed;
-}
-
 interface CacheEntry {
+  readonly identity: string;
   readonly startedAt: number;
   readonly at: number;
   readonly result: AccountRateLimitsReadResult | null;
@@ -151,6 +240,7 @@ interface Flight {
   waiters: number;
 }
 
+// One entry per account and executable: the identity of the login lives inside it, so old logins never pile up.
 const cache = new Map<string, CacheEntry>();
 const flights = new Map<string, Flight>();
 
@@ -158,63 +248,62 @@ export function clearAntigravityUsageCache(): void {
   cache.clear();
 }
 
-function startFlight(key: string, source: AntigravityUsageSource): Flight {
+function startFlight(
+  accountKey: string,
+  flightKey: string,
+  identity: string,
+  source: AntigravityUsageSource,
+  token: Buffer,
+): Flight {
   const controller = new AbortController();
   const startedAt = Date.now();
-  const promise = runUsage(source, controller.signal).then(
+  const promise = runUsage(source, token, controller.signal).then(
     (result) => {
-      cache.set(key, { startedAt, at: Date.now(), result, failure: null });
+      cache.set(accountKey, { identity, startedAt, at: Date.now(), result, failure: null });
       return result;
     },
     (failure: unknown) => {
-      const kept = cache.get(key);
+      const kept = cache.get(accountKey);
       // A late failure never replaces a newer success, and a cancelled read is not a failure of the CLI.
       if (!controller.signal.aborted && !(kept?.result && kept.at > startedAt))
-        cache.set(key, { startedAt, at: Date.now(), result: null, failure });
+        cache.set(accountKey, { identity, startedAt, at: Date.now(), result: null, failure });
       throw failure;
     },
   );
-  promise.catch(() => undefined);
   const flight: Flight = { promise, controller, waiters: 0 };
-  flights.set(key, flight);
-  void promise
-    .then(
-      () => undefined,
-      () => undefined,
-    )
-    .finally(() => {
-      if (flights.get(key) === flight) flights.delete(key);
-    });
+  flights.set(flightKey, flight);
+  const settled = () => {
+    if (flights.get(flightKey) === flight) flights.delete(flightKey);
+  };
+  promise.then(settled, settled);
   return flight;
 }
 
-function waitForFlight(flight: Flight, signal: AbortSignal): Promise<AccountRateLimitsReadResult> {
+function waitForFlight(flight: Flight, flightKey: string, signal: AbortSignal): Promise<AccountRateLimitsReadResult> {
   flight.waiters += 1;
   let left = false;
-  const leave = () => {
-    if (left) return;
-    left = true;
-    flight.waiters -= 1;
-    if (flight.waiters === 0) flight.controller.abort();
-  };
   return new Promise((resolve, reject) => {
+    const finish = (settle: () => void) => {
+      signal.removeEventListener("abort", onAbort);
+      left = true;
+      settle();
+    };
     const onAbort = () => {
-      leave();
+      if (left) return;
+      left = true;
+      flight.waiters -= 1;
+      if (flight.waiters === 0) {
+        flight.controller.abort();
+        // A cancelled run is never shared with a later read, even while it is still cleaning up.
+        if (flights.get(flightKey) === flight) flights.delete(flightKey);
+      }
       reject(signal.reason);
     };
     if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     flight.promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        left = true;
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        left = true;
-        reject(error);
-      },
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error)),
     );
   });
 }
@@ -223,27 +312,30 @@ export const readAntigravityCliUsage = Effect.fn("Antigravity.readCliUsage")(fun
   source: AntigravityUsageSource,
 ) {
   const token = yield* Effect.tryPromise({
-    try: () => stat(source.tokenFile),
+    try: () => readToken(source.tokenFile),
     catch: (cause) => new AntigravityUsageFailed({ cause }),
-  }).pipe(Effect.option);
-  if (Option.isNone(token)) return NO_USAGE;
-  // The login file's identity is part of the key: a new login in the same folder is a new reading.
-  const key = [
-    source.executable,
-    source.geminiDir,
-    source.appDataDir,
-    token.value.ino,
-    token.value.size,
-    token.value.mtimeMs,
-  ].join("\n");
-  const kept = cache.get(key);
-  if (kept) {
+  });
+  if (!token) return NO_USAGE;
+  const accountKey = [source.executable, source.geminiDir, source.appDataDir].join("\n");
+  const flightKey = `${accountKey}\n${token.identity}`;
+  const kept = cache.get(accountKey);
+  if (kept && kept.identity === token.identity) {
     const age = Date.now() - kept.at;
-    if (kept.result && age < USAGE_CACHE_MS) return kept.result;
-    if (!kept.result && age < USAGE_FAILURE_CACHE_MS) return yield* new AntigravityUsageFailed({ cause: kept.failure });
+    if (kept.result && age < USAGE_CACHE_MS) {
+      token.bytes.fill(0);
+      return kept.result;
+    }
+    if (!kept.result && age < USAGE_FAILURE_CACHE_MS) {
+      token.bytes.fill(0);
+      return yield* new AntigravityUsageFailed({ cause: kept.failure });
+    }
   }
+  const shared = flights.get(flightKey);
+  const joined = shared && !shared.controller.signal.aborted ? shared : undefined;
+  if (joined) token.bytes.fill(0);
+  const flight = joined ?? startFlight(accountKey, flightKey, token.identity, source, token.bytes);
   return yield* Effect.tryPromise({
-    try: (signal) => waitForFlight(flights.get(key) ?? startFlight(key, source), signal),
+    try: (signal) => waitForFlight(flight, flightKey, signal),
     catch: (cause) => new AntigravityUsageFailed({ cause }),
   });
 });
