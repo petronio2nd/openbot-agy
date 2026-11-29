@@ -1,14 +1,32 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import {
-  antigravityUsageHome,
   clearAntigravityUsageCache,
   parseAntigravityUsage,
   readAntigravityCliUsage,
 } from "../src/backend/antigravity-cli-usage";
+
+const say = (text: string) => process.stdout.write(`${text}\n`);
+
+if (process.platform === "win32") {
+  say("antigravity-cli-usage e2e skipped: the fake CLI is a POSIX script and the fork only runs on linux-x64.");
+  process.exit(0);
+}
 
 const OUTPUT = [
   "Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-03T09:00:09Z",
@@ -39,13 +57,16 @@ assert.equal(claudeGroup?.secondary?.usedPercent, 17);
 assert.equal(parseAntigravityUsage("nothing useful\n\nerror: boom"), null);
 assert.equal(parseAntigravityUsage(""), null);
 
-// Running the CLI: the fake agy only answers when it finds the login where the print mode looks for it.
+// Running the CLI. The fake only answers when the login is a real, owner-only copy in the home it was given.
 const root = mkdtempSync(join(tmpdir(), "openbot-agy-usage-e2e-"));
+const scratch = join(root, "tmp");
+mkdirSync(scratch);
+process.env.TMPDIR = scratch;
 const geminiDir = join(root, "gemini");
 const appData = join(geminiDir, "antigravity-acp");
 const tokenFile = join(appData, "antigravity-oauth-token");
 mkdirSync(appData, { recursive: true });
-writeFileSync(tokenFile, "fake-token");
+writeFileSync(tokenFile, "token-A");
 const calls = join(root, "calls.log");
 const mode = join(root, "mode");
 writeFileSync(mode, "ok");
@@ -55,69 +76,121 @@ writeFileSync(
   `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ argv: process.argv.slice(2), home: process.env.HOME, geminiHome: process.env.GEMINI_HOME ?? null }) + "\\n");
 const mode = fs.readFileSync(${JSON.stringify(mode)}, "utf8");
+const folder = path.join(process.env.HOME, ".gemini", "antigravity-cli");
+const token = path.join(folder, "antigravity-oauth-token");
+const entry = { pid: process.pid, argv: process.argv.slice(2), home: process.env.HOME, geminiHome: process.env.GEMINI_HOME ?? null };
+try {
+  entry.copy = !fs.lstatSync(folder).isSymbolicLink() && !fs.lstatSync(token).isSymbolicLink();
+  entry.mode = (fs.statSync(token).mode & 0o777).toString(8);
+  entry.files = fs.readdirSync(folder);
+  entry.token = fs.readFileSync(token, "utf8");
+} catch (error) { entry.error = String(error); }
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(entry) + "\\n");
 if (mode === "fail") { process.stderr.write("boom\\n"); process.exit(3); }
-const token = path.join(process.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token");
-if (!fs.existsSync(token)) { process.stdout.write("Not signed in\\n"); process.exit(0); }
-process.stdout.write(${JSON.stringify(OUTPUT)} + "\\n");
+if (!entry.token) { process.stdout.write("Not signed in\\n"); process.exit(0); }
+const out = ${JSON.stringify(OUTPUT)}.replace("94%", entry.token === "token-B" ? "50%" : "94%");
+if (mode === "slow") setTimeout(() => process.stdout.write(out + "\\n"), 60000);
+else if (mode === "wait") setTimeout(() => { process.stdout.write(out + "\\n"); }, 400);
+else process.stdout.write(out + "\\n");
 `,
 );
 chmodSync(fake, 0o755);
 
 const source = { executable: fake, geminiDir, appDataDir: "antigravity-acp", tokenFile };
-const read = () => Effect.runPromise(readAntigravityCliUsage(source).pipe(Effect.result));
+const read = (override = {}) =>
+  Effect.runPromise(readAntigravityCliUsage({ ...source, ...override }).pipe(Effect.result));
+const log = () =>
+  existsSync(calls)
+    ? readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : [];
+const homes = () => readdirSync(scratch).filter((name) => name.startsWith("openbot-antigravity-usage-"));
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 try {
-  const home = antigravityUsageHome(geminiDir, "antigravity-acp");
-  assert.ok(lstatSync(join(home, ".gemini", "antigravity-cli")).isSymbolicLink(), "linked, not copied");
-  assert.equal(antigravityUsageHome(geminiDir, "antigravity-acp"), home, "stable home");
-
+  // Happy path: argv literal, own home with a copy (not a link) of the token only, home removed afterwards.
   const first = await read();
   assert.equal(first._tag, "Success", JSON.stringify(first));
   if (first._tag !== "Success") throw new Error("unreachable");
-  assert.equal(first.success.rateLimits?.secondary?.usedPercent, 20);
-  const logged = readFileSync(calls, "utf8").trim().split("\n");
-  assert.equal(logged.length, 1);
-  const call = JSON.parse(logged[0] ?? "{}");
-  assert.deepEqual(call.argv, ["-p", "/usage", "--print-timeout", "60s"]);
-  assert.equal(call.home, home);
+  assert.equal(first.success.rateLimits?.primary?.usedPercent, 6);
+  const [call] = log();
+  assert.deepEqual(call.argv, ["-p", "/usage", "--print-timeout", "20s"]);
+  assert.equal(call.copy, true, "copied, not linked");
+  assert.equal(call.mode, "600");
+  assert.deepEqual(call.files, ["antigravity-oauth-token"]);
   assert.equal(call.geminiHome, null);
+  assert.ok(call.home.startsWith(join(scratch, "openbot-antigravity-usage-")));
+  assert.deepEqual(homes(), [], "the home of the read is removed");
+  assert.equal(readFileSync(tokenFile, "utf8"), "token-A");
+  assert.deepEqual(readdirSync(appData), ["antigravity-oauth-token"], "nothing is written into the account folder");
 
   await read();
-  assert.equal(
-    readFileSync(calls, "utf8").trim().split("\n").length,
-    1,
-    "second read is served from the 10 minute cache",
-  );
+  assert.equal(log().length, 1, "second read is served from the cache");
 
-  // A failing CLI is a failed read, not a crash, and a failure is not retried at once.
+  // A new login in the same folder is a new reading.
+  writeFileSync(tokenFile, "token-B");
+  const later = new Date(Date.now() + 5_000);
+  utimesSync(tokenFile, later, later);
+  const swapped = await read();
+  assert.equal(log().length, 2, "changed token, new CLI run");
+  assert.equal(swapped._tag === "Success" && swapped.success.rateLimits?.primary?.usedPercent, 50);
+  assert.equal(log()[1].token, "token-B");
+
+  // Concurrent reads of one key share one run.
+  clearAntigravityUsageCache();
+  writeFileSync(mode, "wait");
+  const before = log().length;
+  const both = await Promise.all([read(), read()]);
+  assert.equal(both[0]._tag, "Success");
+  assert.equal(both[1]._tag, "Success");
+  assert.equal(log().length, before + 1, "two concurrent reads, one execution");
+  assert.deepEqual(homes(), []);
+
+  // A failing CLI is a failed read, not a crash; it is not retried at once and leaves no home behind.
   clearAntigravityUsageCache();
   writeFileSync(mode, "fail");
-  const failed = await read();
-  assert.equal(failed._tag, "Failure");
-  const callsAfterFailure = readFileSync(calls, "utf8").trim().split("\n").length;
   assert.equal((await read())._tag, "Failure");
-  assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, callsAfterFailure);
+  const afterFailure = log().length;
+  assert.equal((await read())._tag, "Failure");
+  assert.equal(log().length, afterFailure);
+  assert.deepEqual(homes(), []);
+
+  // Cancelling the read (the runtime deadline) stops the process and removes the home.
+  clearAntigravityUsageCache();
+  writeFileSync(mode, "slow");
+  const controller = new AbortController();
+  const slow = Effect.runPromise(readAntigravityCliUsage(source).pipe(Effect.result), { signal: controller.signal });
+  await sleep(600);
+  const running = log().at(-1);
+  assert.ok(running && alive(running.pid), "the slow CLI is running");
+  controller.abort();
+  await slow.catch(() => undefined);
+  await sleep(500);
+  assert.equal(alive(running.pid), false, "cancelling the read kills the CLI");
+  assert.deepEqual(homes(), []);
 
   // Without a login there is nothing to read and the CLI is not started.
   clearAntigravityUsageCache();
   writeFileSync(mode, "ok");
-  const before = readFileSync(calls, "utf8").trim().split("\n").length;
-  const signedOut = await Effect.runPromise(
-    readAntigravityCliUsage({ ...source, tokenFile: join(root, "missing") }).pipe(Effect.result),
-  );
+  const count = log().length;
+  const signedOut = await read({ tokenFile: join(root, "missing") });
   assert.equal(signedOut._tag, "Success");
   if (signedOut._tag === "Success") assert.equal(signedOut.success.rateLimits, null);
-  assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, before);
-
-  // Removing the link (as the home refresh does) must leave the account folder alone.
-  clearAntigravityUsageCache();
-  rmSync(tokenFile);
-  writeFileSync(tokenFile, "fake-token");
-  rmSync(join(home, ".gemini", "antigravity-cli"), { recursive: true, force: true });
-  assert.equal(existsSync(tokenFile), true, "removing the link keeps the account folder");
-  process.stdout.write("antigravity-cli-usage e2e passed\n");
+  assert.equal(log().length, count);
+  assert.ok(statSync(tokenFile).isFile() && !lstatSync(tokenFile).isSymbolicLink());
+  say("antigravity-cli-usage e2e passed");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
